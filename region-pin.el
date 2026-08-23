@@ -103,7 +103,7 @@ Plist keys: :text :mode :file :line :date.")
 (defvar region-pin--history nil
   "List of pins shown so far, oldest first, as (NAME . PIN) conses.
 NAME is nil for ephemeral pins like `region-pin-instant', `region-pin-follow',
-`region-pin-imenu', `region-pin-imenu-multi'."
+`region-pin-imenu', `region-pin-imenu-multi'.")
 
 (defvar region-pin--history-position nil
   "Index into `region-pin--history' of the pin currently shown, or nil.")
