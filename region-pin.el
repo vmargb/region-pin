@@ -1,7 +1,7 @@
 ;;; region-pin.el --- Syntax-highlighted code snippets, pinned over your buffer -*- lexical-binding: t; -*-
 
 ;; Author: vmargb
-;; Version: 0.2.3
+;; Version: 0.2.4
 ;; Package-Requires: ((emacs "26.1"))
 ;; Keywords: convenience, tools
 
@@ -100,6 +100,14 @@ Plist keys: :text :mode :file :line :date.")
 (defvar region-pin--last-pin nil
   "Data of the last pin that was previewed.")
 
+(defvar region-pin--history nil
+  "List of pins shown so far, oldest first, as (NAME . PIN) conses.
+NAME is nil for ephemeral pins like `region-pin-instant', `region-pin-follow',
+`region-pin-imenu', `region-pin-imenu-multi'."
+
+(defvar region-pin--history-position nil
+  "Index into `region-pin--history' of the pin currently shown, or nil.")
+
 (defconst region-pin--buffer-name " *region-pin*"
   "Name of the (single, reused) buffer used to render pin.")
 
@@ -155,23 +163,23 @@ Plist keys: :text :mode :file :line :date.")
       (user-error "No pins saved yet, use `region-pin-save' first"))
     (completing-read "Pin: " names nil t)))
 
-(defun region-pin--index-of (elt list)
-  "Return the index of ELT in LIST (via `equal'), or nil."
-  (let ((i 0) found)
-    (while (and list (not found))
-      (if (equal elt (car list))
-          (setq found i)
-        (setq i (1+ i) list (cdr list))))
-    found))
-
 ;;; Saving
 
 ;;;###autoload
 (defun region-pin-save (&optional name)
-  "Save the active region with NAME, syntax-highlighted pin."
+  "Save the active region, or the pin currently being previewed, as NAME."
   (interactive)
-  (unless (use-region-p)
-    (user-error "No active region to pin"))
+  (cond
+   ((use-region-p)
+    (region-pin--save-region name))
+   ((and (null region-pin--current-name) region-pin--last-pin)
+    (region-pin--save-pin region-pin--last-pin name))
+   (t
+    (user-error "No active region or previewed pin to save"))))
+
+(defun region-pin--save-region (name)
+  "Capture the active region and save it under NAME.
+Delegates the actual storing to `region-pin--save-pin'."
   (let ((beg (region-beginning))
         (end (region-end)))
     ;; make sure the region is actually fontified before copying
@@ -179,21 +187,48 @@ Plist keys: :text :mode :file :line :date.")
     (if (fboundp 'font-lock-ensure)
         (font-lock-ensure beg end)
       (with-no-warnings (font-lock-fontify-region beg end)))
-    (let* ((text (buffer-substring-no-properties beg end))
-           (default-name (region-pin--default-name text))
-           (name (or name
-                     (read-string (format "Pin name (%s): " default-name)
-                                  nil nil default-name))))
-      (puthash name
-               (list :text text
-                     :mode major-mode
-                     :file (or (buffer-file-name) (buffer-name))
-                     :line (line-number-at-pos beg)
-                     :date (format-time-string "%Y-%m-%d %H:%M"))
-               region-pin--pins)
-      (region-pin--save-to-disk)
+    (let ((pin (list :text (buffer-substring-no-properties beg end)
+                      :mode major-mode
+                      :file (or (buffer-file-name) (buffer-name))
+                      :line (line-number-at-pos beg)
+                      :date (format-time-string "%Y-%m-%d %H:%M"))))
       (deactivate-mark)
-      (message "Pinned region as \"%s\"" name))))
+      (region-pin--save-pin pin name))))
+
+(defun region-pin--save-pin (pin name)
+  "Persist PIN under NAME.
+Prompts for NAME if not given, defaults to a name derived from PINs text.
+If PIN is the one currently being previewed, the preview is promoted to
+the new name in place."
+  (let* ((text (plist-get pin :text))
+         (default-name (region-pin--default-name text))
+         (name (or name
+                   (read-string (format "Pin name (%s): " default-name)
+                                nil nil default-name)))
+         (was-current (eq pin region-pin--last-pin))
+         ;; drop transient fields (like :backend)
+         (clean (list :text text
+                      :mode (plist-get pin :mode)
+                      :file (plist-get pin :file)
+                      :line (plist-get pin :line)
+                      :date (plist-get pin :date))))
+    (puthash name clean region-pin--pins)
+    (region-pin--save-to-disk)
+    (message "Pinned region as \"%s\"" name)
+    (when was-current
+      (setq region-pin--current-name name)
+      (setq region-pin--last-name name)
+      (setq region-pin--last-pin clean)
+      ;; the history entry for this same pin still says "unnamed" (nil)
+      ;; patch it in place so navigating back to it later shows NAME too
+      (let ((cell (and region-pin--history-position
+                        (nthcdr region-pin--history-position region-pin--history))))
+        (when (and cell (eq (cdr (car cell)) pin))
+          (setcar cell (cons name clean))))
+      ;; refresh the header of the buffer already on display (if any) so it
+      ;; drops the "unnamed" label
+      (let ((buf (get-buffer region-pin--buffer-name)))
+        (when buf (region-pin--populate-buffer buf name clean))))))
 
 ;;;###autoload
 (defun region-pin-instant ()
@@ -214,7 +249,7 @@ Unlike `region-pin-save', this does not persist the pin to disk."
                       :line (line-number-at-pos beg)
                       :date (format-time-string "%Y-%m-%d %H:%M"))))
       (deactivate-mark)
-      (region-pin--display nil pin))))
+      (region-pin--show-pin nil pin))))
 
 ;;; Follow and show region (using dumb-jump)
 
@@ -314,12 +349,12 @@ BACKEND is shown in the preview header so you can tell how it was found."
          (file (buffer-file-name (marker-buffer marker)))
          (line (with-current-buffer (marker-buffer marker)
                  (line-number-at-pos (marker-position marker)))))
-    (region-pin--display nil (list :text (car text-mode)
-                                    :mode (cdr text-mode)
-                                    :file (or file (buffer-name (marker-buffer marker)))
-                                    :line line
-                                    :backend backend
-                                    :date (format-time-string "%Y-%m-%d %H:%M")))))
+    (region-pin--show-pin nil (list :text (car text-mode)
+                                     :mode (cdr text-mode)
+                                     :file (or file (buffer-name (marker-buffer marker)))
+                                     :line line
+                                     :backend backend
+                                     :date (format-time-string "%Y-%m-%d %H:%M")))))
 
 ;;;###autoload
 (defun region-pin-follow (&optional identifier)
@@ -373,6 +408,46 @@ like `region-pin-instant', the pin is not persisted to disk."
     (unless candidates
       (user-error "No imenu index available for this buffer (mode: %s)" major-mode))
     (let* ((choice (completing-read "Pin symbol: " candidates nil t))
+           (marker (cdr (assoc choice candidates))))
+      (region-pin--pin-marker marker 'imenu))))
+
+(defun region-pin--live-non-internal-p (buf)
+  "Return non-nil if BUF is live and not an internal buffer."
+  (and (buffer-live-p buf)
+       (not (string-prefix-p " " (buffer-name buf)))))
+
+(defun region-pin--open-buffers ()
+  "Return every user-visible open buffer.
+Fallback used by `region-pin--project-open-buffers' when not in project."
+  (seq-filter #'region-pin--live-non-internal-p (buffer-list)))
+
+(defun region-pin--project-open-buffers ()
+  "Return the open buffers that belong to the current project using project.el."
+  (require 'project nil t)
+  (let ((proj (and (fboundp 'project-current) (project-current))))
+    (if (and proj (fboundp 'project-buffers))
+        (seq-filter #'region-pin--live-non-internal-p (project-buffers proj))
+      (region-pin--open-buffers))))
+
+(defun region-pin--imenu-multi-candidates ()
+  "Return a (LABEL . MARKER) alist of imenu entries across project buffers."
+  (let (result)
+    (dolist (buf (region-pin--project-open-buffers))
+      (dolist (cand (region-pin--buffer-imenu-candidates buf))
+        (push (cons (format "%s: %s" (buffer-name buf) (car cand)) (cdr cand))
+              result)))
+    (nreverse result)))
+
+;;;###autoload
+(defun region-pin-imenu-multi ()
+  "Pick any definition from any open project buffer via `imenu' and pin it.
+Like `region-pin-imenu', but searches every open buffer in the current
+project instead of just the current buffer, mirroring `consult-imenu-multi'"
+  (interactive)
+  (let ((candidates (region-pin--imenu-multi-candidates)))
+    (unless candidates
+      (user-error "No imenu index available in any open project buffer"))
+    (let* ((choice (completing-read "Pin symbol (project buffers): " candidates nil t))
            (marker (cdr (assoc choice candidates))))
       (region-pin--pin-marker marker 'imenu))))
 
@@ -531,7 +606,8 @@ different parent than TARGET, it's deleted and recreated instead of reparented."
 ;;; Dispatch
 
 (defun region-pin--display (name pin)
-  "Render NAME/PIN using whichever backend fits the current display."
+  "Render NAME/PIN using whichever backend fits the current display.
+Pure rendering only, does not touch `region-pin--history'."
   (setq region-pin--current-name name)
   (setq region-pin--last-name name)
   (setq region-pin--last-pin pin)
@@ -546,6 +622,17 @@ different parent than TARGET, it's deleted and recreated instead of reparented."
            (region-pin--display-window buf)))
       (region-pin--display-window buf))))
 
+(defun region-pin--show-pin (name pin)
+  "Display NAME/PIN and record it as a new entry in `region-pin--history'."
+  ;; drop any "forward" history past the current position, same as a
+  ;; browser, navigating back and then visiting something new discards redo
+  (when region-pin--history-position
+    (setq region-pin--history
+          (seq-take region-pin--history (1+ region-pin--history-position))))
+  (setq region-pin--history (append region-pin--history (list (cons name pin))))
+  (setq region-pin--history-position (1- (length region-pin--history)))
+  (region-pin--display name pin))
+
 ;;;###autoload
 (defun region-pin-show (name)
   "Float the saved pin NAME over the corner of your window.
@@ -558,7 +645,7 @@ Calling this again with the pin already showing hides it (toggle)."
       (region-pin-hide t)
     (let ((pin (gethash name region-pin--pins)))
       (unless pin (user-error "No pin named \"%s\"" name))
-      (region-pin--display name pin))))
+      (region-pin--show-pin name pin))))
 
 ;;;###autoload
 (defun region-pin-hide (&optional force-hide)
@@ -581,25 +668,29 @@ With optional prefix argument FORCE-HIDE, only hide and do not toggle."
       (when region-pin--last-pin
         (region-pin--display region-pin--last-name region-pin--last-pin)))))
 
-(defun region-pin--cycle (direction)
-  "Move to the next (DIRECTION 1) or previous (DIRECTION -1) pin."
-  (let* ((names (sort (region-pin--names) #'string<))
-         (pos (region-pin--index-of region-pin--current-name names))
-         (n (length names)))
-    (when (and pos (> n 1))
-      (let* ((new-pos (mod (+ pos direction) n))
-             (new-name (nth new-pos names)))
-        (region-pin--display new-name (gethash new-name region-pin--pins))))))
+(defun region-pin--history-goto (position)
+  "Redisplay the pin at POSITION in `region-pin--history'."
+  (let ((entry (nth position region-pin--history)))
+    (when entry
+      (setq region-pin--history-position position)
+      (region-pin--display (car entry) (cdr entry)))))
 
 (defun region-pin-next ()
-  "Show the next pin (alphabetically) while a pin is showing."
+  "Show the next pin in your preview history.
+Retraces whatever you previewed via `region-pin-show', `region-pin-instant',
+`region-pin-follow', `region-pin-imenu', or `region-pin-imenu-multi'."
   (interactive)
-  (region-pin--cycle 1))
+  (if (and region-pin--history-position
+           (< (1+ region-pin--history-position) (length region-pin--history)))
+      (region-pin--history-goto (1+ region-pin--history-position))
+    (message "region-pin: no next pin in history")))
 
 (defun region-pin-previous ()
-  "Show the previous pin (alphabetically) while a pin is showing."
+  "Show the previous pin in your preview history."
   (interactive)
-  (region-pin--cycle -1))
+  (if (and region-pin--history-position (> region-pin--history-position 0))
+      (region-pin--history-goto (1- region-pin--history-position))
+    (message "region-pin: no previous pin in history")))
 
 ;;;###autoload
 (defun region-pin-delete (name)

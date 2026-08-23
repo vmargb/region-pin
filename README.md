@@ -16,10 +16,8 @@ floating preview of it in the corner of your window.
 
 You don't even have to find it yourself: `region-pin-follow` will look up the
 definition for you and float it instantly. It automatically uses whatever
-`M-.` points to in Emacs's own `xref` layer.
-
-It will choose the best option between [dumb-jump](https://github.com/jacktasia/dumb-jump), `etags`,
-`LSP`, or the language's own backend (like elisp).
+`M-.` points to in Emacs's own `xref` layer. It will choose the best option
+between [dumb-jump](https://github.com/jacktasia/dumb-jump), `etags`, `LSP`, or the language's own backend (like elisp).
 
 If you don't even know where the thing you want is, `region-pin-imenu` lets you
 search every definition in the buffer and pin whichever one you pick.
